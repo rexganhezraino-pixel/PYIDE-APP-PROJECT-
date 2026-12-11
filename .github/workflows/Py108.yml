@@ -1,0 +1,1477 @@
+name: Build PyIDERoid 1.0.8
+
+on:
+  workflow_dispatch:
+  push:
+    paths-ignore:
+      - '**.md'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app app/src/main app/src/main/assets app/src/main/java/com/pyideroid/app app/src/main/res/drawable app/src/main/res/drawable-anydpi-v26 app/src/main/res/values
+
+          echo '>> settings.gradle'
+          cat > settings.gradle <<'PYIDE_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'PyIDERoid'
+          include ':app'
+          PYIDE_EOF
+
+          echo '>> build.gradle'
+          cat > build.gradle <<'PYIDE_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          PYIDE_EOF
+
+          echo '>> gradle.properties'
+          cat > gradle.properties <<'PYIDE_EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          PYIDE_EOF
+
+          echo '>> app/build.gradle'
+          cat > app/build.gradle <<'PYIDE_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          // workflow baru (Py108.yml) mulai run_number dari 1 lagi, jadi pakai offset
+          // biar versionCode tetap lebih besar dari build lama dan update bisa langsung di-install
+          def runNum = (System.getenv('GITHUB_RUN_NUMBER') ?: '1') as Integer
+          def vCode = 10800 + runNum
+
+          android {
+              namespace 'com.pyideroid.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.pyideroid.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode vCode
+                  versionName '1.0.8'
+              }
+
+              signingConfigs {
+                  fixed {
+                      storeFile file('pyideroid.jks')
+                      storePassword 'pyideroid'
+                      keyAlias 'pyideroid'
+                      keyPassword 'pyideroid'
+                  }
+              }
+
+              buildTypes {
+                  debug {
+                      signingConfig signingConfigs.fixed
+                  }
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.fixed
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          PYIDE_EOF
+
+          echo '>> app/src/main/AndroidManifest.xml'
+          cat > app/src/main/AndroidManifest.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:roundIcon="@drawable/ic_launcher"
+                  android:label="PyIDERoid"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          PYIDE_EOF
+
+          echo '>> app/src/main/assets/app.js'
+          cat > app/src/main/assets/app.js <<'PYIDE_EOF'
+          'use strict';
+          const $ = s => document.querySelector(s);
+          const ta = $('#ta'), hlIn = $('#hlIn'), gut = $('#gut'), gutIn = $('#gutIn'), act = $('#act'), acBox = $('#ac'), pop = $('#pop');
+          const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+          /* ---------- penyimpanan (Android bridge, fallback localStorage buat browser) ---------- */
+          const A = window.Android || (() => {
+            const P = 'pyfs:', L = localStorage;
+            return {
+              list() { const r = []; for (let i = 0; i < L.length; i++) { const k = L.key(i); if (k.startsWith(P)) r.push({ name: k.slice(P.length), size: L.getItem(k).length, mtime: 0 }); } return JSON.stringify(r); },
+              read: n => L.getItem(P + n) || '', write: (n, c) => (L.setItem(P + n, c), true), exists: n => L.getItem(P + n) !== null,
+              remove: n => (L.removeItem(P + n), true), rename: (a, b) => (L.setItem(P + b, L.getItem(P + a)), L.removeItem(P + a), true),
+              importFile() { toast('Import hanya tersedia di aplikasi'); }, exportFile() { toast('Export hanya tersedia di aplikasi'); },
+              getSettings: () => L.getItem('pyset') || '', putSettings: s => L.setItem('pyset', s), setBars() {}, toast() {}
+            };
+          })();
+          const listFiles = () => { try { return JSON.parse(A.list()); } catch (e) { return []; } };
+
+          /* ---------- tema ---------- */
+          const THEMES = {
+            dark:    { n: 'Dark+',   l: 0, c: { bg: '#1e1e1e', side: '#252526', bar: '#2d2d2d', bd: '#333333', tx: '#d4d4d4', dim: '#858585', acc: '#3794ff', ln: '#2a2d2e', sel: '#264f78', kw: '#569cd6', kw2: '#c586c0', fn: '#dcdcaa', st: '#ce9178', nu: '#b5cea8', co: '#6a9955', bi: '#4ec9b0', er: '#f48771', sb: '#0e639c', sbt: '#ffffff' } },
+            light:   { n: 'Light+',  l: 1, c: { bg: '#ffffff', side: '#f3f3f3', bar: '#ececec', bd: '#e2e2e2', tx: '#1f1f1f', dim: '#8a8a8a', acc: '#005fb8', ln: '#eef3f9', sel: '#add6ff', kw: '#0000ff', kw2: '#af00db', fn: '#795e26', st: '#a31515', nu: '#098658', co: '#008000', bi: '#267f99', er: '#c72e0f', sb: '#005fb8', sbt: '#ffffff' } },
+            onedark: { n: 'One Dark', l: 0, c: { bg: '#282c34', side: '#21252b', bar: '#21252b', bd: '#181a1f', tx: '#abb2bf', dim: '#5c6370', acc: '#61afef', ln: '#2c313c', sel: '#3e4451', kw: '#c678dd', kw2: '#c678dd', fn: '#61afef', st: '#98c379', nu: '#d19a66', co: '#5c6370', bi: '#56b6c2', er: '#e06c75', sb: '#21252b', sbt: '#9da5b4' } },
+            monokai: { n: 'Monokai', l: 0, c: { bg: '#272822', side: '#1e1f1c', bar: '#1e1f1c', bd: '#3b3c35', tx: '#f8f8f2', dim: '#75715e', acc: '#e6db74', ln: '#3e3d32', sel: '#49483e', kw: '#66d9ef', kw2: '#f92672', fn: '#a6e22e', st: '#e6db74', nu: '#ae81ff', co: '#75715e', bi: '#66d9ef', er: '#f92672', sb: '#414339', sbt: '#f8f8f2' } },
+            nord:    { n: 'Nord',    l: 0, c: { bg: '#2e3440', side: '#3b4252', bar: '#3b4252', bd: '#434c5e', tx: '#d8dee9', dim: '#7b88a1', acc: '#88c0d0', ln: '#3b4252', sel: '#4c566a', kw: '#81a1c1', kw2: '#81a1c1', fn: '#88c0d0', st: '#a3be8c', nu: '#b48ead', co: '#616e88', bi: '#8fbcbb', er: '#bf616a', sb: '#3b4252', sbt: '#d8dee9' } },
+            github:  { n: 'GitHub Dark', l: 0, c: { bg: '#0d1117', side: '#161b22', bar: '#161b22', bd: '#30363d', tx: '#c9d1d9', dim: '#8b949e', acc: '#58a6ff', ln: '#1c2128', sel: '#264f78', kw: '#ff7b72', kw2: '#ff7b72', fn: '#d2a8ff', st: '#a5d6ff', nu: '#79c0ff', co: '#8b949e', bi: '#ffa657', er: '#f85149', sb: '#161b22', sbt: '#8b949e' } },
+            mocha:   { n: 'Mocha',   l: 0, c: { bg: '#1e1e2e', side: '#181825', bar: '#181825', bd: '#313244', tx: '#cdd6f4', dim: '#7f849c', acc: '#89b4fa', ln: '#262637', sel: '#45475a', kw: '#cba6f7', kw2: '#cba6f7', fn: '#89b4fa', st: '#a6e3a1', nu: '#fab387', co: '#6c7086', bi: '#f9e2af', er: '#f38ba8', sb: '#181825', sbt: '#a6adc8' } },
+            gruvbox: { n: 'Gruvbox', l: 0, c: { bg: '#282828', side: '#32302f', bar: '#32302f', bd: '#3c3836', tx: '#ebdbb2', dim: '#928374', acc: '#d79921', ln: '#32302f', sel: '#504945', kw: '#fb4934', kw2: '#fb4934', fn: '#b8bb26', st: '#b8bb26', nu: '#d3869b', co: '#928374', bi: '#fabd2f', er: '#fb4934', sb: '#3c3836', sbt: '#ebdbb2' } },
+            ayulight:{ n: 'Ayu Light', l: 1, c: { bg: '#fcfcfc', side: '#f3f4f5', bar: '#f3f4f5', bd: '#e6e7e9', tx: '#5c6166', dim: '#a0a6ac', acc: '#ff9940', ln: '#f3f4f5', sel: '#d3e1f5', kw: '#fa8d3e', kw2: '#fa8d3e', fn: '#f2ae49', st: '#86b300', nu: '#a37acc', co: '#a0a6ac', bi: '#399ee6', er: '#e65050', sb: '#f3f4f5', sbt: '#5c6166' } },
+            solar:   { n: 'Solarized', l: 1, c: { bg: '#fdf6e3', side: '#eee8d5', bar: '#eee8d5', bd: '#e0d9c3', tx: '#586e75', dim: '#93a1a1', acc: '#268bd2', ln: '#f3ecd7', sel: '#e3dcc6', kw: '#859900', kw2: '#cb4b16', fn: '#268bd2', st: '#2aa198', nu: '#d33682', co: '#93a1a1', bi: '#b58900', er: '#dc322f', sb: '#eee8d5', sbt: '#586e75' } }
+          };
+
+          const FONTS = [
+            { id: 'sys', n: 'Sistem', f: '"Droid Sans Mono","Roboto Mono",monospace' },
+            { id: 'jb', n: 'JetBrains Mono', f: "'PI JetBrains',monospace" },
+            { id: 'fira', n: 'Fira Code', f: "'PI Fira',monospace" },
+            { id: 'src', n: 'Source Code Pro', f: "'PI Source',monospace" },
+            { id: 'plex', n: 'IBM Plex Mono', f: "'PI Plex',monospace" },
+            { id: 'ubu', n: 'Ubuntu Mono', f: "'PI Ubuntu',monospace" }
+          ];
+          const fontOf = id => FONTS.find(f => f.id === id) || FONTS[1];
+          const DEF = { theme: 'dark', font: 'jb', lhr: 1.6, fs: 14, autoClose: true, smartIndent: true, ac: true, anim: true, tabs: [], last: '' };
+          let cfg = Object.assign({}, DEF);
+          try { Object.assign(cfg, JSON.parse(A.getSettings() || '{}')); } catch (e) {}
+          const saveCfg = () => { try { A.putSettings(JSON.stringify(cfg)); } catch (e) {} };
+
+          function applyTheme() {
+            const t = THEMES[cfg.theme] || THEMES.dark, r = document.documentElement.style;
+            for (const k in t.c) r.setProperty('--' + k, t.c[k]);
+            try { A.setBars(t.c.bar, !!t.l); } catch (e) {}
+          }
+          let lh = 22, cw = 8.4;
+          const PAD = 10, PADX = 16;
+          function measure() {
+            const m = document.createElement('span');
+            m.style.cssText = 'position:absolute;visibility:hidden;white-space:pre;font-variant-ligatures:none;font:' + cfg.fs + 'px var(--mono)';
+            m.textContent = 'M'.repeat(100); document.body.appendChild(m);
+            cw = m.getBoundingClientRect().width / 100 || cfg.fs * .6; m.remove();
+            lines = 0; schedule();
+          }
+          function applyFont() {
+            lh = Math.round(cfg.fs * cfg.lhr);
+            const r = document.documentElement.style, f = fontOf(cfg.font);
+            r.setProperty('--mono', f.f); r.setProperty('--fs', cfg.fs + 'px'); r.setProperty('--lh', lh + 'px');
+            measure();
+            if (document.fonts && f.id !== 'sys') document.fonts.load(cfg.fs + 'px ' + f.f.split(',')[0]).then(measure, () => {});
+          }
+          const applyAnim = () => document.body.classList.toggle('noanim', !cfg.anim);
+
+          /* ---------- syntax highlight ---------- */
+          const KW = new Set('False None True and as assert async await class def del global is lambda nonlocal not or in'.split(' '));
+          const CTRL = new Set('break continue elif else except finally for from if import pass raise return try while with yield'.split(' '));
+          const BI = new Set('print input len range int str float list dict set tuple bool abs min max sum sorted reversed enumerate zip map filter round type isinstance chr ord any all super object self time random Exception ValueError TypeError'.split(' '));
+          const TOK = /(#[^\n]*)|([rRbBfFuU]{0,2}(?:"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?))|(\b(?:0[xXoObB][\da-fA-F_]+|\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?)j?\b)|(@[\w.]+)|([A-Za-z_]\w*)/g;
+          function hilite(src) {
+            let out = '', last = 0, prev = '', m;
+            TOK.lastIndex = 0;
+            while ((m = TOK.exec(src))) {
+              if (m.index > last) out += esc(src.slice(last, m.index));
+              const t = m[0]; let c = '';
+              if (m[1]) c = 'co'; else if (m[2]) c = 'st'; else if (m[3]) c = 'nu'; else if (m[4]) c = 'dc';
+              else if (KW.has(t)) c = 'kw'; else if (CTRL.has(t)) c = 'k2';
+              else if (prev === 'def') c = 'fn'; else if (prev === 'class') c = 'bi';
+              else if (BI.has(t)) c = 'bi'; else if (src[TOK.lastIndex] === '(') c = 'fn';
+              out += c ? '<span class="' + c + '">' + esc(t) + '</span>' : esc(t);
+              prev = m[5] ? t : '';
+              last = TOK.lastIndex;
+            }
+            return out + esc(src.slice(last)) + '\n ';
+          }
+
+          /* ---------- render editor ---------- */
+          let lines = 0, raf = 0, actDiv = null, curLn = 0;
+          function render() {
+            raf = 0;
+            const v = ta.value;
+            hlIn.innerHTML = hilite(v);
+            let n = 1; for (let i = 0; i < v.length; i++) if (v.charCodeAt(i) === 10) n++;
+            if (n !== lines) {
+              lines = n; let h = '';
+              for (let i = 1; i <= n; i++) h += '<div>' + i + '</div>';
+              gutIn.innerHTML = h; actDiv = null;
+              gut.style.width = Math.ceil(String(n).length * cw * .85 + 26) + 'px';
+            }
+            sync(); caret();
+          }
+          const schedule = () => { if (!raf) raf = requestAnimationFrame(render); };
+          function sync() {
+            const x = ta.scrollLeft, y = ta.scrollTop;
+            hlIn.style.transform = 'translate(' + (-x) + 'px,' + (-y) + 'px)';
+            gutIn.style.transform = 'translateY(' + (-y) + 'px)';
+            act.style.transform = 'translateY(' + (PAD + curLn * lh - y) + 'px)';
+          }
+          function lineCol(pos) {
+            const v = ta.value, ls = v.lastIndexOf('\n', pos - 1) + 1;
+            let ln = 0; for (let i = 0; i < ls; i++) if (v.charCodeAt(i) === 10) ln++;
+            return { ln, col: pos - ls };
+          }
+          function fmtSize(b) { return b < 1024 ? b + ' B' : (b / 1024).toFixed(1) + ' KB'; }
+          function caret() {
+            const p = lineCol(ta.selectionStart);
+            curLn = p.ln;
+            act.style.transform = 'translateY(' + (PAD + curLn * lh - ta.scrollTop) + 'px)';
+            const d = gutIn.children[curLn];
+            if (d !== actDiv) { if (actDiv) actDiv.classList.remove('on'); if (d) d.classList.add('on'); actDiv = d; }
+            const sel = ta.selectionEnd - ta.selectionStart;
+            $('#sPos').textContent = 'Ln ' + (p.ln + 1) + ', Col ' + (p.col + 1) + (sel ? ' (' + sel + ' dipilih)' : '');
+            $('#sInfo').textContent = lines + ' baris \u00b7 Spasi: 4';
+            $('#sSize').textContent = fmtSize(new Blob([ta.value]).size);
+            $('#crumbInfo').textContent = fontOf(cfg.font).n + ' \u00b7 ' + cfg.fs + 'px';
+          }
+          ta.addEventListener('scroll', () => { sync(); acHide(); });
+          let selRaf = 0;
+          document.addEventListener('selectionchange', () => {
+            if (document.activeElement !== ta || selRaf) return;
+            selRaf = requestAnimationFrame(() => { selRaf = 0; caret(); });
+          });
+
+          /* ---------- edit helper ---------- */
+          let busy = false;
+          function ins(text, caretAt) {
+            busy = true; ta.focus();
+            let ok = false;
+            try { ok = text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text); } catch (e) {}
+            if (!ok) { ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end'); onEdit(); }
+            busy = false;
+            if (caretAt != null) { const p = ta.selectionEnd - text.length + caretAt; ta.setSelectionRange(p, p); }
+            schedule();
+          }
+          const PAIR = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'" };
+          const CLOSERS = ')]}"\'';
+          function ctx() {
+            const v = ta.value, s = ta.selectionStart, e = ta.selectionEnd, ls = v.lastIndexOf('\n', s - 1) + 1;
+            return { v, s, e, before: v.slice(ls, s), next: v[e] || '' };
+          }
+          // return true kalau karakter sudah ditangani
+          function typeChar(d) {
+            const { v, s, e, before, next } = ctx();
+            if (cfg.autoClose) {
+              if (CLOSERS.includes(d) && s === e && next === d) { ta.setSelectionRange(s + 1, s + 1); caret(); return true; }
+              if (PAIR[d]) {
+                const isQ = d === '"' || d === "'";
+                const blockQ = isQ && /\w$/.test(before) && !/(^|\W)[rRbBfFuU]{1,2}$/.test(before);
+                if (!blockQ) {
+                  if (s !== e) ins(d + v.slice(s, e) + PAIR[d]);
+                  else ins(d + PAIR[d], 1);
+                  return true;
+                }
+              }
+            }
+            if (d === ' ' && cfg.smartIndent && s === e && /^ *$/.test(before)) { ins(' '.repeat(4 - before.length % 4)); return true; }
+            return false;
+          }
+          function newline() {
+            const { v, s, e, before } = ctx();
+            let ind = before.match(/^ */)[0];
+            if (cfg.smartIndent) {
+              const code = before.replace(/#.*$/, '').trimEnd();
+              if (code.endsWith(':')) ind += '    ';
+              else if (/^\s*(return|pass|break|continue|raise)\b/.test(before)) ind = ind.slice(4);
+            }
+            const pc = v[s - 1];
+            if (cfg.autoClose && s > 0 && '([{'.includes(pc) && v[e] === PAIR[pc]) { ins('\n' + ind + '    \n' + ind, ind.length + 5); return; }
+            ins('\n' + ind);
+          }
+          function backspace() {
+            const { v, s, e, before, next } = ctx();
+            if (s !== e || s === 0) return false;
+            if (cfg.autoClose && next && PAIR[v[s - 1]] === next) { ta.setSelectionRange(s - 1, s + 1); ins(''); return true; }
+            if (cfg.smartIndent && /^ +$/.test(before)) {
+              const k = before.length % 4 || 4;
+              if (k > 1) { ta.setSelectionRange(s - k, s); ins(''); return true; }
+            }
+            return false;
+          }
+          ta.addEventListener('beforeinput', ev => {
+            if (busy) return;
+            const t = ev.inputType, d = ev.data;
+            if (t === 'insertLineBreak' || t === 'insertParagraph' || (t === 'insertText' && d === '\n')) { ev.preventDefault(); newline(); return; }
+            if (t === 'insertText' && d && d.length === 1 && typeChar(d)) { ev.preventDefault(); return; }
+            if (t === 'deleteContentBackward' && backspace()) ev.preventDefault();
+          });
+          ta.addEventListener('input', ev => {
+            onEdit();
+            if (cfg.anim && ev.data && ev.data.length === 1 && ev.data !== ' ') typePop(ev.data);
+          });
+          function typePop(ch) {
+            const p = lineCol(ta.selectionStart);
+            pop.textContent = ch;
+            pop.style.left = (PADX + (p.col - 1) * cw - ta.scrollLeft) + 'px';
+            pop.style.top = (PAD + p.ln * lh - ta.scrollTop) + 'px';
+            pop.classList.remove('go'); void pop.offsetWidth; pop.classList.add('go');
+          }
+          function onEdit() {
+            markDirty(); schedule(); clearErr();
+            if (cfg.anim) { act.classList.add('typing'); clearTimeout(onEdit.a); onEdit.a = setTimeout(() => act.classList.remove('typing'), 260); }
+            clearTimeout(onEdit.t); onEdit.t = setTimeout(acUpdate, 60);
+          }
+
+          /* ---------- snippet & autocomplete ---------- */
+          const SNIPS = [
+            { k: 'def', d: 'fungsi', b: 'def $0():\n    pass' },
+            { k: 'for', d: 'loop range', b: 'for i in range($0):\n    ' },
+            { k: 'forin', d: 'loop list', b: 'for item in $0:\n    ' },
+            { k: 'while', d: 'loop while', b: 'while $0:\n    ' },
+            { k: 'if', d: 'kondisi', b: 'if $0:\n    ' },
+            { k: 'ifelse', d: 'if / else', b: 'if $0:\n    pass\nelse:\n    pass' },
+            { k: 'elif', d: 'else if', b: 'elif $0:\n    ' },
+            { k: 'class', d: 'kelas', b: 'class $0:\n    def __init__(self):\n        pass' },
+            { k: 'try', d: 'try / except', b: 'try:\n    $0\nexcept Exception as e:\n    print("Error:", e)' },
+            { k: 'main', d: 'blok utama', b: 'if __name__ == "__main__":\n    $0' },
+            { k: 'print', d: 'cetak', b: 'print($0)' },
+            { k: 'input', d: 'baca input', b: 'nilai = input("$0")' },
+            { k: 'imtime', d: 'import time', b: 'import time\n$0' },
+            { k: 'imrandom', d: 'import random', b: 'import random\n$0' },
+            { k: 'sleep', d: 'jeda detik', b: 'time.sleep($0)' },
+            { k: 'randint', d: 'angka acak', b: 'random.randint(1, $0)' },
+            { k: 'choice', d: 'pilih acak', b: 'random.choice($0)' },
+            { k: 'timer', d: 'ukur waktu', b: 'mulai = time.time()\n$0\nprint("Durasi:", round(time.time() - mulai, 3), "detik")' }
+          ];
+          const MOD = {
+            time: ['sleep', 'time', 'localtime', 'strftime', 'ctime', 'gmtime', 'asctime', 'mktime'],
+            random: ['randint', 'random', 'choice', 'shuffle', 'uniform', 'randrange', 'seed', 'sample']
+          };
+          const FN_LIKE = new Set('print input len range int str float list dict set tuple bool abs min max sum sorted reversed enumerate zip map filter round type isinstance chr ord any all super'.split(' '));
+          let acItems = [], acFrom = 0;
+          function acHide() { acBox.classList.remove('on'); acItems = []; }
+          function acUpdate() {
+            if (!cfg.ac || document.activeElement !== ta) return acHide();
+            const { v, s, e, before } = ctx();
+            if (s !== e || before.includes('#')) return acHide();
+            const m = before.match(/(?:(\w+)\.)?([A-Za-z_]\w*)$/);
+            if (!m) return acHide();
+            const w = m[2], lw = w.toLowerCase(), mod = m[1];
+            if ((before.split('"').length % 2 === 0) || (before.split("'").length % 2 === 0)) return acHide();
+            const items = [], seen = new Set();
+            const add = (t, kind, extra) => { if (items.length < 6 && !seen.has(t) && (t !== w || kind === 's') && t.toLowerCase().startsWith(lw)) { seen.add(t); items.push(Object.assign({ t, kind }, extra)); } };
+            if (mod && MOD[mod]) MOD[mod].forEach(f => add(f, 'f', { paren: true }));
+            else if (!mod) {
+              SNIPS.forEach(sn => add(sn.k, 's', { sn }));
+              seen.clear(); items.forEach(i => seen.add(i.t + '_s'));
+              const addW = (t, kind, ex) => { if (items.length < 6 && !seen.has(t) && t !== w && t.toLowerCase().startsWith(lw) && !items.some(i => i.t === t && i.kind !== 's')) { seen.add(t); items.push(Object.assign({ t, kind }, ex)); } };
+              [...KW, ...CTRL].forEach(k => addW(k, 'k'));
+              BI.forEach(k => addW(k, 'f', { paren: FN_LIKE.has(k) }));
+              (v.match(/[A-Za-z_]\w{2,}/g) || []).forEach(k => addW(k, 'w'));
+            }
+            if (!items.length) return acHide();
+            acItems = items; acFrom = s - w.length;
+            const L = { s: 'S', k: 'K', f: 'F', w: 'W' }, D = { s: 'snippet', k: 'keyword', f: 'fungsi', w: 'kata' };
+            acBox.innerHTML = items.map((it, i) => '<div class="ai" data-i="' + i + '"><i class="' + it.kind + '">' + L[it.kind] + '</i>' + esc(it.t) + '<small>' + (it.sn ? esc(it.sn.d) : D[it.kind]) + '</small></div>').join('');
+            const p = lineCol(s), area = $('#area').getBoundingClientRect();
+            let x = PADX + (p.col - w.length) * cw - ta.scrollLeft, y = PAD + (p.ln + 1) * lh - ta.scrollTop + 2;
+            x = Math.max(4, Math.min(x, area.width - 200));
+            const hBox = items.length * 33 + 4;
+            if (y + hBox > area.height - 10) y = Math.max(4, y - lh - hBox - 4);
+            acBox.style.left = x + 'px'; acBox.style.top = y + 'px';
+            acBox.classList.add('on');
+          }
+          function expand(body, from) {
+            const v = ta.value, to = ta.selectionStart, ls = v.lastIndexOf('\n', from - 1) + 1;
+            const ind = v.slice(ls, from).match(/^ */)[0];
+            let b = body.replace(/\n/g, '\n' + ind), c = b.indexOf('$0');
+            b = b.replace('$0', ''); if (c < 0) c = b.length;
+            ta.setSelectionRange(from, to); ins(b, c);
+          }
+          function acApply(i) {
+            const it = acItems[i]; if (!it) return;
+            acHide();
+            if (it.sn) expand(it.sn.b, acFrom);
+            else if (it.paren) expand(it.t + '($0)', acFrom);
+            else { ta.setSelectionRange(acFrom, ta.selectionStart); ins(it.t); }
+          }
+          acBox.addEventListener('pointerdown', e => e.preventDefault());
+          acBox.addEventListener('mousedown', e => e.preventDefault());
+          acBox.addEventListener('click', e => { const el = e.target.closest('.ai'); if (el) acApply(+el.dataset.i); });
+          ta.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== ta) acHide(); }, 150));
+
+          /* ---------- baris tombol simbol ---------- */
+          const KEYS = [['tab', '\u21e5'], ['left', '\u2039'], ['right', '\u203a'], '|', '(', ')', ':', '"', "'", '[', ']', '{', '}', '=', '.', ',', '#', '_', '+', '-', '*', '/', '<', '>', '|', ['undo', '\u21b6'], ['redo', '\u21b7']];
+          $('#keys').innerHTML = KEYS.map(k => k === '|' ? '<span class="kgap"></span>' : Array.isArray(k) ? '<button class="k a" data-a="' + k[0] + '">' + k[1] + '</button>' : '<button class="k" data-c="' + esc(k) + '">' + esc(k) + '</button>').join('');
+          $('#keys').addEventListener('mousedown', e => e.preventDefault());
+          $('#keys').addEventListener('click', e => {
+            const b = e.target.closest('.k'); if (!b) return;
+            ta.focus();
+            const c = b.dataset.c, a = b.dataset.a;
+            if (c) { if (!typeChar(c)) ins(c); return; }
+            const s = ta.selectionStart;
+            if (a === 'tab') { if (acItems.length && acBox.classList.contains('on')) acApply(0); else ins('    '); }
+            else if (a === 'left') { ta.setSelectionRange(Math.max(0, s - 1), Math.max(0, s - 1)); caret(); }
+            else if (a === 'right') { ta.setSelectionRange(s + 1, s + 1); caret(); }
+            else if (a === 'undo') { document.execCommand('undo'); schedule(); }
+            else if (a === 'redo') { document.execCommand('redo'); schedule(); }
+          });
+
+          /* ---------- file & tab ---------- */
+          let cur = null, dirty = false, saveT = 0;
+          const SAMPLE = '# Selamat datang di PyIDERoid\nimport time\nimport random\n\n\ndef lempar_dadu():\n    return random.randint(1, 6)\n\n\nnama = input("Siapa nama kamu? ")\nprint("Halo,", nama + "!")\n\nfor i in range(3):\n    print("Lempar ke-" + str(i + 1) + ":", lempar_dadu())\n    time.sleep(0.4)\n\nprint("Selesai jam", time.strftime("%H:%M:%S"))\n';
+          function markDirty() {
+            if (!cur) return;
+            dirty = true; $('#sSave').textContent = 'Belum disimpan'; $('#sSave').classList.add('dirty');
+            const t = document.querySelector('.tab.on'); if (t) t.classList.add('dirty');
+            clearTimeout(saveT); saveT = setTimeout(flushSave, 700);
+          }
+          function flushSave() {
+            clearTimeout(saveT);
+            if (cur && dirty) { A.write(cur, ta.value); dirty = false; }
+            $('#sSave').textContent = 'Tersimpan'; $('#sSave').classList.remove('dirty');
+            document.querySelectorAll('.tab.dirty').forEach(t => t.classList.remove('dirty'));
+          }
+          window.flushSave = flushSave;
+          function openFile(n) {
+            if (cur) flushSave();
+            if (!cfg.tabs.includes(n)) cfg.tabs.push(n);
+            cur = n; cfg.last = n; saveCfg();
+            ta.value = A.read(n); dirty = false;
+            ta.scrollTop = 0; ta.scrollLeft = 0; ta.setSelectionRange(0, 0);
+            $('#crumbName').textContent = n;
+            lines = 0; render(); renderTabs(); flushSave(); renderFiles();
+          }
+          function closeTab(n) {
+            if (n === cur) flushSave();
+            cfg.tabs = cfg.tabs.filter(t => t !== n);
+            if (n === cur) { cur = null; ensureOpen(); } else { saveCfg(); renderTabs(); }
+          }
+          function ensureOpen() {
+            cfg.tabs = cfg.tabs.filter(t => A.exists(t));
+            if (cfg.tabs.length) return openFile(cfg.tabs.includes(cfg.last) ? cfg.last : cfg.tabs[cfg.tabs.length - 1]);
+            const fs = listFiles();
+            if (fs.length) return openFile(fs[0].name);
+            A.write('main.py', SAMPLE); openFile('main.py');
+          }
+          function renderTabs() {
+            $('#tabs').innerHTML = cfg.tabs.map(t => '<div class="tab' + (t === cur ? ' on' : '') + '" data-n="' + esc(t) + '"><span class="pyb">PY</span>' + esc(t) + '<span class="dot"></span><button class="x" aria-label="Tutup tab"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>').join('');
+            const on = document.querySelector('.tab.on'), bar = $('#tabs');
+            if (on) { const l = on.offsetLeft, r = l + on.offsetWidth; if (l < bar.scrollLeft) bar.scrollLeft = l - 8; else if (r > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = r - bar.clientWidth + 8; }
+          }
+          $('#tabs').addEventListener('click', e => {
+            const tab = e.target.closest('.tab'); if (!tab) return;
+            if (e.target.closest('.x')) closeTab(tab.dataset.n); else if (tab.dataset.n !== cur) openFile(tab.dataset.n);
+          });
+          function renderFiles() {
+            const fs = listFiles();
+            $('#flist').innerHTML = fs.length ? fs.map(f => '<div class="fi' + (f.name === cur ? ' on' : '') + '" data-n="' + esc(f.name) + '"><span class="pyb">PY</span><span class="nm">' + esc(f.name) + '</span><span class="sz">' + fmtSize(f.size) + '</span><button class="ib more" aria-label="Opsi"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg></button></div>').join('') : '<div class="empty">Belum ada file. Ketuk + untuk membuat file baru.</div>';
+            $('#fCount').textContent = fs.length + ' file';
+          }
+          const validName = n => n && /^[^\/\\]+$/.test(n) && n !== '.' && n !== '..';
+          async function newFile() {
+            let n = await ask('File baru', 'script.py'); if (n == null) return;
+            n = n.trim(); if (!validName(n)) return toast('Nama file tidak valid');
+            if (!/\.\w+$/.test(n)) n += '.py';
+            if (A.exists(n)) return toast(n + ' sudah ada');
+            A.write(n, ''); openFile(n); closeAll(); toast(n + ' dibuat');
+          }
+          async function fileMenu(n) {
+            const i = await menu(n, ['Buka', 'Ganti nama', 'Duplikat', 'Export', 'Hapus']);
+            if (i === 0) { openFile(n); closeAll(); }
+            if (i === 1) {
+              let nn = await ask('Ganti nama', n); if (nn == null || (nn = nn.trim()) === n) return;
+              if (!validName(nn)) return toast('Nama file tidak valid');
+              if (n === cur) flushSave();
+              if (!A.rename(n, nn)) return toast('Gagal ganti nama (nama sudah dipakai?)');
+              cfg.tabs = cfg.tabs.map(t => t === n ? nn : t); if (cur === n) { cur = nn; cfg.last = nn; }
+              saveCfg(); renderTabs(); renderFiles(); $('#crumbName').textContent = cur; toast('Nama diganti');
+            }
+            if (i === 2) {
+              if (n === cur) flushSave();
+              const dot = n.lastIndexOf('.'), base = dot > 0 ? n.slice(0, dot) : n, ext = dot > 0 ? n.slice(dot) : '';
+              let k = 1, nn; do { nn = base + '_salinan' + (k > 1 ? k : '') + ext; k++; } while (A.exists(nn));
+              A.write(nn, A.read(n)); renderFiles(); toast(nn + ' dibuat');
+            }
+            if (i === 3) { if (n === cur) flushSave(); A.exportFile(n); }
+            if (i === 4) {
+              if (!(await confirmBox('Hapus ' + n + '? File tidak bisa dikembalikan.'))) return;
+              A.remove(n); renderFiles();
+              if (cfg.tabs.includes(n)) { if (n === cur) { dirty = false; } closeTab(n); }
+              toast(n + ' dihapus');
+            }
+          }
+          $('#flist').addEventListener('click', e => {
+            const f = e.target.closest('.fi'); if (!f) return;
+            if (e.target.closest('.more')) fileMenu(f.dataset.n); else { openFile(f.dataset.n); closeAll(); }
+          });
+          $('#fNew').onclick = newFile;
+          $('#fImp').onclick = () => A.importFile();
+          window.onImported = n => { renderFiles(); openFile(n); closeAll(); toast(n + ' diimport'); };
+
+          /* ---------- panel, drawer, modal ---------- */
+          const scrim = $('#scrim');
+          function openLayer(el) { closeAll(); acHide(); ta.blur(); el.classList.add('on'); scrim.classList.add('on'); }
+          function closeAll() { ['#drawer', '#set', '#snip'].forEach(s => $(s).classList.remove('on')); scrim.classList.remove('on'); }
+          scrim.onclick = closeAll;
+          document.querySelectorAll('.pclose').forEach(b => b.onclick = closeAll);
+          $('#bMenu').onclick = () => { renderFiles(); openLayer($('#drawer')); };
+          let VER = '1.0.8'; try { VER = A.version ? A.version() : VER; } catch (e) {}
+          $('#ver').textContent = 'v' + VER;
+          $('#bSet').onclick = () => { renderSettings(); openLayer($('#set')); };
+          $('#bSnip').onclick = () => { renderSnips(); openLayer($('#snip')); };
+
+          let modalRes = null;
+          function showModal(html, onDone) {
+            const m = $('#modal'); m.innerHTML = '<div class="box">' + html + '</div>'; m.classList.add('on');
+            return new Promise(res => { modalRes = v => { m.classList.remove('on'); modalRes = null; res(onDone(v)); }; });
+          }
+          $('#modal').addEventListener('click', e => {
+            if (!modalRes) return;
+            if (e.target.id === 'modal') return modalRes(null);
+            const b = e.target.closest('[data-r]'); if (b) modalRes(b.dataset.r);
+          });
+          function ask(title, val) {
+            const p = showModal('<h3>' + esc(title) + '</h3><input id="mIn" value="' + esc(val) + '"><div class="btns"><button data-r="x">Batal</button><button data-r="ok" class="pri">Simpan</button></div>', r => r === 'ok' ? $('#mIn').value : null);
+            const inp = $('#mIn'); setTimeout(() => { inp.focus(); const d = val.lastIndexOf('.'); inp.setSelectionRange(0, d > 0 ? d : val.length); }, 60);
+            inp.onkeydown = e => { if (e.key === 'Enter' && modalRes) modalRes('ok'); };
+            return p;
+          }
+          const confirmBox = text => showModal('<h3>' + esc(text) + '</h3><div class="btns"><button data-r="x">Batal</button><button data-r="ok" class="danger">Hapus</button></div>', r => r === 'ok');
+          const menu = (title, opts) => showModal('<h3>' + esc(title) + '</h3>' + opts.map((o, i) => '<button class="mi' + (o === 'Hapus' ? ' danger' : '') + '" data-r="' + i + '">' + o + '</button>').join(''), r => r == null || r === 'x' ? -1 : +r);
+          let toastT = 0;
+          function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 1900); }
+          window.toast = toast;
+
+          /* ---------- pengaturan ---------- */
+          const TOGGLES = [
+            ['autoClose', 'Tutup kurung otomatis', 'Ketik ( [ { atau tanda kutip, pasangannya muncul sendiri'],
+            ['smartIndent', 'Indentasi otomatis', 'Enter setelah ":" dan spasi di awal baris langsung jadi 4 spasi'],
+            ['ac', 'Saran kode', 'Snippet, keyword, dan fungsi muncul saat mengetik'],
+            ['anim', 'Animasi ketik', 'Efek halus pada huruf dan baris aktif']
+          ];
+          function renderSettings() {
+            const th = Object.keys(THEMES).map(k => {
+              const c = THEMES[k].c;
+              return '<button class="th' + (k === cfg.theme ? ' on' : '') + '" data-t="' + k + '" style="background:' + c.side + ';color:' + c.tx + '"><div class="pv" style="background:' + c.bg + '"><i style="width:70%;background:' + c.kw + '"></i><i style="width:45%;background:' + c.st + '"></i><i style="width:85%;background:' + c.fn + '"></i></div><span>' + THEMES[k].n + '</span></button>';
+            }).join('');
+            const fo = FONTS.map(f => '<button class="fo' + (f.id === cfg.font ? ' on' : '') + '" data-f="' + f.id + '"><code style="font-family:' + esc(f.f) + '">def run():</code><span>' + f.n + '</span></button>').join('');
+            $('#setBody').innerHTML = '<div class="lbl">Tema</div><div class="grid">' + th + '</div>' +
+              '<div class="lbl">Font kode</div><div class="grid">' + fo + '</div>' +
+              '<div class="lbl">Ukuran huruf <b id="fsv">' + cfg.fs + 'px</b></div><input type="range" id="fsr" min="11" max="22" value="' + cfg.fs + '">' +
+              '<div class="lbl">Jarak baris <b id="lhv">' + cfg.lhr.toFixed(1) + '</b></div><input type="range" id="lhr" min="1.3" max="2" step="0.1" value="' + cfg.lhr + '">' +
+              '<div class="lbl">Editor</div>' + TOGGLES.map(t => '<div class="row" data-k="' + t[0] + '"><div>' + t[1] + '<small>' + t[2] + '</small></div><span class="sw' + (cfg[t[0]] ? ' on' : '') + '"></span></div>').join('') +
+              '<div class="about"><b>PyIDERoid ' + esc(VER) + '</b><br>Python 3 offline (Skulpt). Modul yang didukung: time dan random.</div>';
+            $('#fsr').oninput = e => { cfg.fs = +e.target.value; $('#fsv').textContent = cfg.fs + 'px'; applyFont(); saveCfg(); };
+            $('#lhr').oninput = e => { cfg.lhr = +e.target.value; $('#lhv').textContent = cfg.lhr.toFixed(1); applyFont(); saveCfg(); };
+          }
+          $('#setBody').addEventListener('click', e => {
+            const f = e.target.closest('.fo');
+            if (f) { cfg.font = f.dataset.f; applyFont(); saveCfg(); document.querySelectorAll('.fo').forEach(x => x.classList.toggle('on', x === f)); return; }
+            const t = e.target.closest('.th');
+            if (t) { cfg.theme = t.dataset.t; applyTheme(); saveCfg(); document.querySelectorAll('.th').forEach(x => x.classList.toggle('on', x === t)); return; }
+            const r = e.target.closest('.row');
+            if (r) { const k = r.dataset.k; cfg[k] = !cfg[k]; r.querySelector('.sw').classList.toggle('on', cfg[k]); saveCfg(); applyAnim(); }
+          });
+          function renderSnips() {
+            $('#snipBody').innerHTML = SNIPS.map((s, i) => '<div class="sn" data-i="' + i + '"><b>' + s.k + '</b><div><small>' + esc(s.d) + '</small><pre>' + esc(s.b.replace('$0', '')) + '</pre></div></div>').join('');
+          }
+          $('#snipBody').addEventListener('click', e => {
+            const s = e.target.closest('.sn'); if (!s) return;
+            closeAll(); ta.focus();
+            const p = ta.selectionStart; expand(SNIPS[+s.dataset.i].b, p);
+          });
+
+          /* ---------- terminal & run ---------- */
+          const con = $('#con'), out = $('#out');
+          let running = false, stopFlag = false, pendingInput = null, buf = [], bufRaf = 0, errLine = -1, runs = 0;
+          function write(text, cls) {
+            buf.push([text, cls || '']);
+            if (!bufRaf) bufRaf = requestAnimationFrame(flushOut);
+          }
+          function addNode(html, cls) { flushOut(); const s = document.createElement('span'); s.className = cls; s.innerHTML = html; out.appendChild(s); out.scrollTop = out.scrollHeight; }
+          function flushOut() {
+            if (bufRaf) { cancelAnimationFrame(bufRaf); bufRaf = 0; }
+            if (!buf.length) return;
+            const frag = document.createDocumentFragment();
+            for (const [t, c] of buf) { const s = document.createElement('span'); if (c) s.className = c; s.textContent = t; frag.appendChild(s); }
+            buf = []; out.appendChild(frag);
+            while (out.childNodes.length > 5000) out.removeChild(out.firstChild);
+            out.scrollTop = out.scrollHeight;
+          }
+          function chip(state, text) { const c = $('#chip'); c.className = state; $('#chipTx').textContent = text; }
+          const openCon = () => con.classList.add('on');
+          const closeCon = () => con.classList.remove('on');
+          $('#cX').onclick = closeCon;
+          $('#cClr').onclick = () => { if (running) return; out.innerHTML = ''; runs = 0; chip('', 'Siap'); };
+          $('#cRe').onclick = () => { if (running) stopRun(); else runCode(); };
+          $('#cCopy').onclick = () => {
+            const t = out.innerText.trim(); if (!t) return toast('Output masih kosong');
+            try { if (window.Android && A.copy) A.copy(t); else navigator.clipboard.writeText(t); toast('Output disalin'); } catch (e) { toast('Gagal menyalin'); }
+          };
+          /* geser handle untuk ubah tinggi terminal */
+          (() => {
+            const g = $('#grip'); let y0 = 0, h0 = 0;
+            g.addEventListener('pointerdown', e => { y0 = e.clientY; h0 = con.getBoundingClientRect().height; con.classList.add('drag'); g.setPointerCapture(e.pointerId); });
+            g.addEventListener('pointermove', e => {
+              if (!con.classList.contains('drag')) return;
+              const max = $('#ed').getBoundingClientRect().height - 20;
+              con.style.setProperty('--conH', Math.max(140, Math.min(max, h0 + (y0 - e.clientY))) + 'px');
+            });
+            const end = () => { con.classList.remove('drag'); };
+            g.addEventListener('pointerup', end); g.addEventListener('pointercancel', end);
+          })();
+          function askInput(prompt) {
+            if (prompt) write(String(prompt));
+            flushOut();
+            return new Promise((res, rej) => {
+              const wrap = document.createElement('span'); wrap.className = 'ask';
+              const inp = document.createElement('input');
+              inp.setAttribute('autocapitalize', 'off'); inp.setAttribute('autocomplete', 'off'); inp.setAttribute('enterkeyhint', 'send');
+              wrap.appendChild(inp); out.appendChild(wrap); out.scrollTop = out.scrollHeight;
+              chip('run', 'Menunggu input');
+              setTimeout(() => inp.focus(), 60);
+              pendingInput = { rej, wrap };
+              inp.onkeydown = e => {
+                if (e.key !== 'Enter' && e.keyCode !== 13) return;
+                e.preventDefault();
+                const val = inp.value; wrap.remove(); pendingInput = null;
+                write(val + '\n', 'in'); chip('run', 'Berjalan'); res(val);
+              };
+            });
+          }
+          function builtinRead(x) {
+            if (Sk.builtinFiles === undefined || Sk.builtinFiles.files[x] === undefined) throw "File not found: '" + x + "'";
+            return Sk.builtinFiles.files[x];
+          }
+          function clearErr() {
+            if (errLine >= 0) { const d = gutIn.children[errLine]; if (d) d.classList.remove('bad'); errLine = -1; $('#sErr').textContent = ''; }
+          }
+          function runCode() {
+            if (running) return stopRun();
+            openCon();
+            if (!window.Sk) { write('Mesin Python belum siap. Tunggu sebentar lalu coba lagi.\n', 'err'); return; }
+            flushSave(); acHide(); clearErr(); ta.blur();
+            const hint = out.querySelector('.hint'); if (hint) hint.remove();
+            running = true; stopFlag = false; document.body.classList.add('running');
+            chip('run', 'Berjalan');
+            if (runs++) addNode('', 'sep');
+            addNode('<b>$</b> python ' + esc(cur), 'cmd');
+            const t0 = performance.now();
+            const secs = () => ((performance.now() - t0) / 1000).toFixed(2) + ' dtk';
+            Sk.configure({
+              output: t => write(t), read: builtinRead, inputfun: askInput, inputfunTakesPrompt: true,
+              __future__: Sk.python3, yieldLimit: 40, execLimit: null
+            });
+            Sk.misceval.asyncToPromise(
+              () => Sk.importMainWithBody('<stdin>', false, ta.value, true),
+              { '*': () => { if (stopFlag) throw new Error('__STOP__'); } }
+            ).then(() => {
+              addNode('exit 0 \u00b7 ' + secs(), 'exit');
+              chip('ok', 'Selesai');
+            }).catch(e => {
+              if (stopFlag || (e && e.message === '__STOP__')) { addNode('dihentikan \u00b7 ' + secs(), 'exit'); chip('', 'Dihentikan'); return; }
+              const msg = String(e && e.toString ? e.toString() : e);
+              write('\n' + msg + '\n', 'err');
+              addNode('exit 1 \u00b7 ' + secs(), 'exit e');
+              chip('err', 'Error');
+              const m = msg.match(/line (\d+)/);
+              if (m) {
+                errLine = +m[1] - 1; const d = gutIn.children[errLine]; if (d) d.classList.add('bad');
+                $('#sErr').textContent = 'Error di baris ' + m[1];
+              }
+            }).finally(() => { running = false; document.body.classList.remove('running'); flushOut(); });
+          }
+          function stopRun() {
+            stopFlag = true;
+            if (pendingInput) { pendingInput.wrap.remove(); const r = pendingInput.rej; pendingInput = null; r(new Error('__STOP__')); }
+          }
+          $('#bRun').onclick = runCode;
+
+          /* ---------- tombol back Android ---------- */
+          window.handleBack = () => {
+            if (modalRes) { modalRes(null); return true; }
+            if (document.querySelector('#drawer.on,#set.on,#snip.on')) { closeAll(); return true; }
+            if (acBox.classList.contains('on')) { acHide(); return true; }
+            if (con.classList.contains('on')) { closeCon(); return true; }
+            flushSave(); return false;
+          };
+
+          /* ---------- start ---------- */
+          applyTheme(); applyAnim(); applyFont();
+          ensureOpen();
+          window.addEventListener('resize', () => { schedule(); acHide(); });
+          PYIDE_EOF
+
+          echo '>> app/src/main/assets/index.html'
+          cat > app/src/main/assets/index.html <<'PYIDE_EOF'
+          <!DOCTYPE html>
+          <html lang="id">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+          <title>PyIDERoid</title>
+          <link rel="stylesheet" href="fonts.css">
+          <link rel="stylesheet" href="style.css">
+          </head>
+          <body>
+          <div id="app">
+            <header id="top">
+              <button class="ib" id="bMenu" aria-label="Explorer"><svg viewBox="0 0 24 24"><path d="M3.5 6.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg></button>
+              <div id="tabs"></div>
+              <button class="ib" id="bSnip" aria-label="Snippet"><svg viewBox="0 0 24 24"><path d="M9 5c-2 0-3 1-3 3v2l-2 2 2 2v2c0 2 1 3 3 3M15 5c2 0 3 1 3 3v2l2 2-2 2v2c0 2-1 3-3 3"/></svg></button>
+              <button class="ib" id="bSet" aria-label="Pengaturan"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+              <button id="bRun" aria-label="Jalankan"><svg class="play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg><svg class="stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg></button>
+            </header>
+            <div id="crumb"><span>proyek</span><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><b id="crumbName">main.py</b><span class="sp"></span><span id="crumbInfo"></span></div>
+
+            <main id="ed">
+              <div id="gut"><div id="gutIn"></div></div>
+              <div id="area">
+                <div id="act"></div>
+                <pre id="hl" aria-hidden="true"><code id="hlIn"></code></pre>
+                <div id="pop"></div>
+                <textarea id="ta" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off"></textarea>
+                <div id="ac"></div>
+              </div>
+
+              <section id="con">
+                <div id="grip"><i></i></div>
+                <div class="ch">
+                  <span class="ttl">Terminal</span>
+                  <span id="chip"><i></i><span id="chipTx">Siap</span></span>
+                  <span class="sp"></span>
+                  <button class="ib" id="cRe" aria-label="Jalankan ulang"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button>
+                  <button class="ib" id="cCopy" aria-label="Salin output"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>
+                  <button class="ib" id="cClr" aria-label="Bersihkan"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg></button>
+                  <button class="ib" id="cX" aria-label="Tutup"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+                </div>
+                <div id="out"><div class="hint">Ketuk tombol jalankan untuk menjalankan file ini. Output dan input() muncul di sini.</div></div>
+              </section>
+            </main>
+
+            <div id="keys"></div>
+            <footer id="status">
+              <span id="sSave">Tersimpan</span>
+              <span id="sErr"></span>
+              <span class="sp"></span>
+              <span id="sPos">Ln 1, Col 1</span>
+              <span id="sInfo">Spasi: 4</span>
+              <span id="sSize">0 B</span>
+              <span>Python</span>
+            </footer>
+          </div>
+
+          <div id="scrim"></div>
+          <aside id="drawer">
+            <div class="dh"><b>Explorer</b><span class="sp"></span>
+              <button class="ib" id="fNew" aria-label="File baru"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+              <button class="ib" id="fImp" aria-label="Import file"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>
+            </div>
+            <div class="dsub">File proyek</div>
+            <div id="flist"></div>
+            <div class="dfoot"><span id="fCount"></span><span class="sp"></span><span id="ver"></span></div>
+          </aside>
+
+          <section id="set" class="panel">
+            <div class="grab"></div>
+            <div class="ph"><b>Pengaturan</b><span class="sp"></span><button class="ib pclose" aria-label="Tutup"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+            <div class="pb" id="setBody"></div>
+          </section>
+
+          <section id="snip" class="panel">
+            <div class="grab"></div>
+            <div class="ph"><b>Snippet</b><span class="sp"></span><button class="ib pclose" aria-label="Tutup"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+            <div class="pb" id="snipBody"></div>
+          </section>
+
+          <div id="modal"></div>
+          <div id="toast"></div>
+
+          <script src="app.js"></script>
+          <script src="skulpt.min.js"></script>
+          <script src="skulpt-stdlib.js"></script>
+          </body>
+          </html>
+          PYIDE_EOF
+
+          echo '>> app/src/main/assets/style.css'
+          cat > app/src/main/assets/style.css <<'PYIDE_EOF'
+          :root{--fs:14px;--lh:22px;--pad:10px;--ez:cubic-bezier(.22,1,.36,1);--mono:monospace;
+          --ui:Roboto,"Segoe UI",system-ui,sans-serif;--r:10px}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:13px/1.45 var(--ui);overflow:hidden;user-select:none;-webkit-user-select:none}
+          button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+          svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+          .sp{flex:1}
+          #app{display:flex;flex-direction:column;height:100%}
+          #top,#crumb,#ed,#gut,#keys,#status,#con,#drawer,.panel,.k,.box,#ac{transition:background-color .3s,color .3s,border-color .3s}
+
+          /* bar atas */
+          #top{display:flex;align-items:flex-end;gap:2px;height:48px;padding:0 6px;background:var(--bar);flex:none}
+          #top>.ib,#bRun{align-self:center}
+          .ib{width:38px;height:38px;border-radius:9px;display:grid;place-items:center;color:var(--dim);flex:none}
+          .ib:active{background:var(--ln);color:var(--tx)}
+          #tabs{flex:1;display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;height:40px;align-items:flex-end;scroll-behavior:smooth}
+          #tabs::-webkit-scrollbar{display:none}
+          .tab{display:flex;align-items:center;gap:7px;height:36px;padding:0 4px 0 12px;color:var(--dim);border-radius:9px 9px 0 0;white-space:nowrap;position:relative;font-size:12.5px}
+          .tab.on{background:var(--bg);color:var(--tx)}
+          .tab .x{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;opacity:.55}
+          .tab .x:active{background:var(--ln);opacity:1}
+          .tab .x svg{width:13px;height:13px}
+          .tab .dot{width:7px;height:7px;border-radius:50%;background:var(--acc);display:none;margin-right:-2px}
+          .tab.dirty .dot{display:block}
+          .pyb{width:16px;height:16px;flex:none;border-radius:4px;display:grid;place-items:center;background:var(--ln);color:var(--bi);font:700 8.5px var(--ui)}
+          #bRun{width:38px;height:34px;margin:0 2px 0 4px;border-radius:10px;background:var(--acc);color:var(--bg);display:grid;place-items:center;transition:transform .2s var(--ez),background-color .25s}
+          #bRun:active{transform:scale(.93)}
+          #bRun svg{grid-area:1/1;fill:currentColor;stroke:none;width:17px;height:17px;transition:opacity .2s,transform .25s var(--ez)}
+          #bRun .stop{opacity:0;transform:scale(.6)}
+          body.running #bRun{background:var(--er)}
+          body.running #bRun .play{opacity:0;transform:scale(.6)}
+          body.running #bRun .stop{opacity:1;transform:none}
+
+          /* breadcrumb */
+          #crumb{display:flex;align-items:center;gap:4px;height:26px;padding:0 14px;background:var(--bg);color:var(--dim);font-size:11.5px;border-bottom:1px solid var(--bd);flex:none;white-space:nowrap;overflow:hidden}
+          #crumb svg{width:12px;height:12px}
+          #crumb b{font-weight:500;color:var(--tx)}
+
+          /* editor */
+          #ed{position:relative;flex:1;display:flex;overflow:hidden;background:var(--bg)}
+          #gut{flex:none;overflow:hidden;background:var(--bg);font:var(--fs)/var(--lh) var(--mono);color:var(--dim)}
+          #gutIn{padding:var(--pad) 12px 200px 10px;text-align:right;will-change:transform}
+          #gutIn div{height:var(--lh);font-size:.82em;opacity:.6;transition:opacity .15s,color .15s}
+          #gutIn div.on{opacity:1;color:var(--tx)}
+          #gutIn div.bad{opacity:1;color:var(--er);font-weight:700}
+          #area{position:relative;flex:1;overflow:hidden;border-left:1px solid var(--bd)}
+          #hl,#ta{position:absolute;inset:0;margin:0;border:0;font:var(--fs)/var(--lh) var(--mono);font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;letter-spacing:0;tab-size:4;white-space:pre;padding:var(--pad) 16px}
+          #hl{overflow:hidden;pointer-events:none;color:var(--tx)}
+          #hlIn{display:block;font:inherit;will-change:transform;min-width:100%}
+          #ta{width:100%;height:100%;resize:none;outline:none;background:transparent;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--acc);overflow:auto;padding-bottom:45vh;user-select:text;-webkit-user-select:text;overscroll-behavior:none}
+          #ta::selection{background:var(--sel)}
+          #ta::-webkit-scrollbar{width:5px;height:5px}
+          #ta::-webkit-scrollbar-thumb{background:var(--bd);border-radius:3px}
+          #act{position:absolute;left:0;right:0;top:0;height:var(--lh);background:var(--ln);pointer-events:none;transition:transform .1s var(--ez);will-change:transform}
+          #act::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--acc);opacity:0;transition:opacity .5s}
+          #act.typing::before{opacity:.8;transition:opacity .06s}
+          #pop{position:absolute;left:0;top:0;font:var(--fs)/var(--lh) var(--mono);color:var(--acc);pointer-events:none;opacity:0;white-space:pre;will-change:transform,opacity}
+          #pop.go{animation:pop .22s var(--ez)}
+          @keyframes pop{0%{opacity:.75;transform:translateY(-3px) scale(1.12)}100%{opacity:0;transform:none}}
+          body.noanim #act,body.noanim #act::before{transition:none}
+          body.noanim #pop{display:none}
+          .kw{color:var(--kw)}.k2{color:var(--kw2)}.fn{color:var(--fn)}.st{color:var(--st)}.nu{color:var(--nu)}.co{color:var(--co);font-style:italic}.bi{color:var(--bi)}.dc{color:var(--fn)}
+
+          /* saran kode */
+          #ac{position:absolute;z-index:5;min-width:200px;max-width:82%;background:var(--side);border:1px solid var(--bd);border-radius:var(--r);box-shadow:0 10px 28px rgba(0,0,0,.22);overflow:hidden;padding:4px;opacity:0;transform:translateY(-6px);pointer-events:none;transition:opacity .14s,transform .2s var(--ez)}
+          #ac.on{opacity:1;transform:none;pointer-events:auto}
+          .ai{display:flex;align-items:center;gap:9px;padding:6px 8px;border-radius:7px;font:12.5px var(--mono);color:var(--tx)}
+          .ai:first-child{background:var(--ln)}
+          .ai i{font-style:normal;width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font:700 9.5px var(--ui);color:var(--bg);flex:none}
+          .ai i.s{background:var(--fn)}.ai i.k{background:var(--kw)}.ai i.f{background:var(--bi)}.ai i.w{background:var(--dim)}
+          .ai small{margin-left:auto;padding-left:10px;color:var(--dim);font:11px var(--ui)}
+
+          /* tombol simbol */
+          #keys{display:flex;gap:5px;padding:6px 8px;overflow-x:auto;background:var(--side);border-top:1px solid var(--bd);flex:none;scrollbar-width:none}
+          #keys::-webkit-scrollbar{display:none}
+          .k{flex:none;min-width:36px;height:32px;padding:0 9px;border-radius:8px;background:var(--bg);color:var(--tx);font:14px var(--mono);display:grid;place-items:center;transition:transform .12s var(--ez),background-color .12s}
+          .k:active{transform:scale(.9);background:var(--ln)}
+          .k.a{color:var(--dim)}
+          .k svg{width:17px;height:17px}
+          .kgap{flex:none;width:1px;margin:6px 3px;background:var(--bd)}
+
+          /* status bar */
+          #status{display:flex;align-items:center;gap:14px;height:24px;padding:0 12px;background:var(--sb);color:var(--sbt);font-size:11px;flex:none;white-space:nowrap;overflow:hidden}
+          #sSave{display:flex;align-items:center;gap:6px}
+          #sSave::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.8}
+          #sSave.dirty::before{background:#e5b450;opacity:1}
+          #sErr:empty{display:none}
+          #sErr{font-weight:600}
+
+          /* terminal */
+          #con{position:absolute;left:0;right:0;bottom:0;height:var(--conH,48%);min-height:140px;z-index:6;background:var(--side);border-top:1px solid var(--bd);border-radius:14px 14px 0 0;display:flex;flex-direction:column;transform:translate3d(0,104%,0);transition:transform .34s var(--ez);box-shadow:0 -12px 32px rgba(0,0,0,.16)}
+          #con.on{transform:none}
+          #con.drag{transition:none}
+          #grip{height:14px;display:grid;place-items:center;touch-action:none;flex:none}
+          #grip i{width:36px;height:4px;border-radius:2px;background:var(--bd)}
+          .ch{display:flex;align-items:center;gap:8px;height:38px;padding:0 4px 0 16px;flex:none}
+          .ttl{font-weight:600;font-size:13px}
+          #chip{display:flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:11px;background:var(--ln);color:var(--dim);font-size:11px}
+          #chip i{width:6px;height:6px;border-radius:50%;background:var(--dim)}
+          #chip.run i{background:var(--acc);animation:breathe 1.4s ease-in-out infinite}
+          #chip.ok i{background:var(--nu)}
+          #chip.err i{background:var(--er)}
+          @keyframes breathe{50%{opacity:.35}}
+          #out{flex:1;overflow:auto;margin:0 10px 10px;padding:10px 12px 24px;border-radius:var(--r);background:var(--bg);font:12.5px/1.6 var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--tx);user-select:text;-webkit-user-select:text}
+          #out .hint{color:var(--dim);font-family:var(--ui);white-space:normal}
+          #out .err{color:var(--er)}
+          #out .in{color:var(--acc)}
+          #out .cmd{display:block;color:var(--dim);margin-top:4px}
+          #out .cmd b{color:var(--acc);font-weight:600}
+          #out .exit{display:inline-flex;gap:8px;align-items:center;margin-top:8px;padding:3px 10px;border-radius:6px;background:var(--side);color:var(--dim);font:11px var(--ui)}
+          #out .exit.e{color:var(--er)}
+          #out .sep{display:block;height:1px;background:var(--bd);margin:12px 0 6px}
+          #out .ask{display:inline-flex;align-items:center;gap:6px}
+          #out .ask::before{content:"\203a";color:var(--acc)}
+          #out input{font:inherit;color:var(--acc);background:transparent;border:0;border-bottom:1px solid var(--bd);outline:none;min-width:50vw;padding:1px 0}
+          #out input:focus{border-color:var(--acc)}
+
+          /* drawer */
+          #scrim{position:fixed;inset:0;background:rgba(0,0,0,.38);opacity:0;pointer-events:none;transition:opacity .3s var(--ez);z-index:20}
+          #scrim.on{opacity:1;pointer-events:auto}
+          #drawer{position:fixed;top:0;bottom:0;left:0;width:min(84vw,320px);z-index:21;background:var(--side);display:flex;flex-direction:column;transform:translate3d(-104%,0,0);transition:transform .34s var(--ez);box-shadow:8px 0 30px rgba(0,0,0,.2)}
+          #drawer.on{transform:none}
+          .dh{display:flex;align-items:center;height:52px;padding:0 6px 0 18px;font-size:14px}
+          .dsub{padding:6px 18px 8px;font-size:11.5px;color:var(--dim)}
+          #flist{flex:1;overflow:auto;padding:0 8px}
+          .fi{display:flex;align-items:center;gap:10px;padding:0 2px 0 10px;height:44px;border-radius:9px;color:var(--tx)}
+          .fi.on{background:var(--ln)}
+          .fi:active{background:var(--ln)}
+          .fi .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .fi .sz{color:var(--dim);font-size:11px}
+          .dfoot{display:flex;padding:12px 18px;color:var(--dim);font-size:11px;border-top:1px solid var(--bd)}
+          .empty{padding:28px 12px;color:var(--dim);text-align:center;line-height:1.6}
+
+          /* panel bawah */
+          .panel{position:fixed;left:0;right:0;bottom:0;max-height:84%;z-index:21;background:var(--side);border-radius:18px 18px 0 0;display:flex;flex-direction:column;transform:translate3d(0,104%,0);transition:transform .36s var(--ez);box-shadow:0 -10px 34px rgba(0,0,0,.2)}
+          .panel.on{transform:none}
+          .grab{width:36px;height:4px;border-radius:2px;background:var(--bd);margin:8px auto 0;flex:none}
+          .ph{display:flex;align-items:center;height:48px;padding:0 6px 0 20px;font-size:15px;flex:none}
+          .pb{overflow:auto;padding:0 18px 28px}
+          .lbl{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);margin:18px 2px 10px}
+          .lbl b{color:var(--tx);font-weight:500}
+          .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(98px,1fr));gap:8px}
+          .th{border-radius:11px;padding:7px;border:1.5px solid var(--bd);text-align:left;transition:border-color .2s,transform .15s var(--ez)}
+          .th:active{transform:scale(.96)}
+          .th.on{border-color:var(--acc)}
+          .th .pv{height:46px;border-radius:7px;padding:8px;display:flex;flex-direction:column;gap:5px}
+          .th .pv i{display:block;height:5px;border-radius:3px}
+          .th span{display:block;margin-top:6px;font-size:11.5px}
+          .fo{border-radius:10px;padding:10px;border:1.5px solid var(--bd);background:var(--bg);text-align:left;transition:border-color .2s,transform .15s var(--ez)}
+          .fo:active{transform:scale(.96)}
+          .fo.on{border-color:var(--acc)}
+          .fo code{display:block;font-size:15px;color:var(--fn);white-space:nowrap;overflow:hidden}
+          .fo span{display:block;margin-top:4px;font-size:11px;color:var(--dim)}
+          .row{display:flex;align-items:center;gap:12px;padding:13px 2px;border-bottom:1px solid var(--bd)}
+          .row:last-child{border-bottom:0}
+          .row div{flex:1}.row small{display:block;color:var(--dim);font-size:11.5px;margin-top:2px}
+          .sw{width:38px;height:22px;border-radius:11px;background:var(--bd);position:relative;transition:background-color .2s;flex:none}
+          .sw::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .25s var(--ez)}
+          .sw.on{background:var(--acc)}.sw.on::after{transform:translateX(16px)}
+          input[type=range]{width:100%;accent-color:var(--acc);margin:0}
+          .about{margin-top:22px;padding:14px;border-radius:var(--r);background:var(--bg);color:var(--dim);font-size:12px;line-height:1.6}
+          .about b{color:var(--tx)}
+          .sn{display:flex;gap:12px;padding:11px 4px;border-bottom:1px solid var(--bd);align-items:flex-start;border-radius:8px}
+          .sn:active{background:var(--ln)}
+          .sn b{font:600 13px var(--mono);color:var(--fn);min-width:66px}
+          .sn div{flex:1;min-width:0}.sn small{color:var(--dim)}
+          .sn pre{margin:5px 0 0;font:11.5px/1.5 var(--mono);color:var(--dim);white-space:pre;overflow:hidden;text-overflow:ellipsis}
+
+          /* modal + toast */
+          #modal{position:fixed;inset:0;z-index:40;display:grid;place-items:center;background:rgba(0,0,0,.42);opacity:0;pointer-events:none;transition:opacity .22s}
+          #modal.on{opacity:1;pointer-events:auto}
+          .box{width:min(88vw,340px);background:var(--side);border-radius:16px;padding:20px;transform:translateY(10px) scale(.97);transition:transform .3s var(--ez);box-shadow:0 20px 50px rgba(0,0,0,.3)}
+          #modal.on .box{transform:none}
+          .box h3{margin:0 0 14px;font-size:15px;font-weight:600;word-break:break-word}
+          .box input{width:100%;font:14px var(--mono);padding:11px 12px;border-radius:10px;border:1.5px solid var(--bd);background:var(--bg);color:var(--tx);outline:none}
+          .box input:focus{border-color:var(--acc)}
+          .box .btns{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+          .box .btns button{padding:9px 16px;border-radius:9px;color:var(--dim)}
+          .box .btns .pri{background:var(--acc);color:var(--bg);font-weight:600}
+          .box .btns .danger{background:var(--er);color:#fff;font-weight:600}
+          .mi{display:block;width:100%;text-align:left;padding:12px 10px;border-radius:9px}
+          .mi:active{background:var(--ln)}
+          .mi.danger{color:var(--er)}
+          #toast{position:fixed;left:50%;bottom:84px;z-index:50;transform:translate(-50%,12px);opacity:0;background:var(--tx);color:var(--bg);padding:9px 16px;border-radius:12px;font-size:12.5px;transition:opacity .2s,transform .3s var(--ez);pointer-events:none;max-width:86vw;text-align:center}
+          #toast.on{opacity:1;transform:translate(-50%,0)}
+          @media (prefers-reduced-motion:reduce){*{transition-duration:.01ms!important;animation-duration:.01ms!important}}
+          PYIDE_EOF
+
+          echo '>> app/src/main/java/com/pyideroid/app/MainActivity.java'
+          cat > app/src/main/java/com/pyideroid/app/MainActivity.java <<'PYIDE_EOF'
+          package com.pyideroid.app;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.view.View;
+          import android.view.Window;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
+
+          public class MainActivity extends Activity {
+              private static final int REQ_IMPORT = 41;
+              private static final int REQ_EXPORT = 42;
+              private WebView web;
+              private File dir;
+              private String pendingExport;
+
+              @Override
+              protected void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+                  dir = new File(getFilesDir(), "projects");
+                  if (!dir.exists()) dir.mkdirs();
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.parseColor("#1E1E1E"));
+                  web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  web.setVerticalScrollBarEnabled(false);
+                  web.setHorizontalScrollBarEnabled(false);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setTextZoom(100);
+                  s.setSupportZoom(false);
+                  web.setWebViewClient(new WebViewClient());
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.addJavascriptInterface(new Bridge(), "Android");
+                  setContentView(web);
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              private void js(final String code) {
+                  web.post(() -> web.evaluateJavascript(code, null));
+              }
+
+              private File safe(String name) {
+                  if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\")
+                          || name.equals(".") || name.equals("..")) return null;
+                  return new File(dir, name);
+              }
+
+              private static String readAll(InputStream in) throws Exception {
+                  ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int n;
+                  while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                  in.close();
+                  return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+              }
+
+              private static void writeAll(OutputStream out, String text) throws Exception {
+                  out.write(text.getBytes(StandardCharsets.UTF_8));
+                  out.flush();
+                  out.close();
+              }
+
+              private String displayName(Uri uri) {
+                  String name = null;
+                  try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                      if (c != null && c.moveToFirst()) {
+                          int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (i >= 0) name = c.getString(i);
+                      }
+                  } catch (Exception ignored) { }
+                  if (name == null || name.isEmpty()) name = "import.py";
+                  return name.replace("/", "_").replace("\\", "_");
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (res != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  try {
+                      if (req == REQ_IMPORT) {
+                          String text = readAll(getContentResolver().openInputStream(uri));
+                          String name = displayName(uri);
+                          File f = new File(dir, name);
+                          String base = name, ext = "";
+                          int dot = name.lastIndexOf('.');
+                          if (dot > 0) { base = name.substring(0, dot); ext = name.substring(dot); }
+                          int k = 1;
+                          while (f.exists()) { name = base + "_" + k + ext; f = new File(dir, name); k++; }
+                          writeAll(new FileOutputStream(f), text);
+                          js("window.onImported&&onImported(" + JSONObject.quote(name) + ")");
+                      } else if (req == REQ_EXPORT && pendingExport != null) {
+                          writeAll(getContentResolver().openOutputStream(uri, "w"), pendingExport);
+                          pendingExport = null;
+                          js("window.toast&&toast('File berhasil diekspor')");
+                      }
+                  } catch (Exception e) {
+                      js("window.toast&&toast(" + JSONObject.quote("Gagal: " + e.getMessage()) + ")");
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  web.evaluateJavascript("window.handleBack?handleBack():false", v -> {
+                      if (!"true".equals(v)) MainActivity.super.onBackPressed();
+                  });
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  js("window.flushSave&&flushSave()");
+              }
+
+              class Bridge {
+                  @JavascriptInterface
+                  public String list() {
+                      JSONArray arr = new JSONArray();
+                      File[] fs = dir.listFiles();
+                      if (fs != null) {
+                          Arrays.sort(fs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+                          for (File f : fs) {
+                              if (!f.isFile()) continue;
+                              try {
+                                  JSONObject o = new JSONObject();
+                                  o.put("name", f.getName());
+                                  o.put("size", f.length());
+                                  o.put("mtime", f.lastModified());
+                                  arr.put(o);
+                              } catch (Exception ignored) { }
+                          }
+                      }
+                      return arr.toString();
+                  }
+
+                  @JavascriptInterface
+                  public String read(String name) {
+                      File f = safe(name);
+                      if (f == null || !f.exists()) return "";
+                      try { return readAll(new FileInputStream(f)); } catch (Exception e) { return ""; }
+                  }
+
+                  @JavascriptInterface
+                  public boolean write(String name, String content) {
+                      File f = safe(name);
+                      if (f == null) return false;
+                      try { writeAll(new FileOutputStream(f), content); return true; } catch (Exception e) { return false; }
+                  }
+
+                  @JavascriptInterface
+                  public boolean exists(String name) {
+                      File f = safe(name);
+                      return f != null && f.exists();
+                  }
+
+                  @JavascriptInterface
+                  public boolean remove(String name) {
+                      File f = safe(name);
+                      return f != null && f.delete();
+                  }
+
+                  @JavascriptInterface
+                  public boolean rename(String from, String to) {
+                      File a = safe(from), b = safe(to);
+                      return a != null && b != null && !b.exists() && a.renameTo(b);
+                  }
+
+                  @JavascriptInterface
+                  public void importFile() {
+                      runOnUiThread(() -> {
+                          Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          try { startActivityForResult(i, REQ_IMPORT); } catch (Exception e) { toast("Pemilih file tidak tersedia"); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void exportFile(String name) {
+                      pendingExport = read(name);
+                      runOnUiThread(() -> {
+                          Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("text/x-python");
+                          i.putExtra(Intent.EXTRA_TITLE, name);
+                          try { startActivityForResult(i, REQ_EXPORT); } catch (Exception e) { toast("Pemilih file tidak tersedia"); }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public String getSettings() {
+                      return getSharedPreferences("pyide", Context.MODE_PRIVATE).getString("cfg", "");
+                  }
+
+                  @JavascriptInterface
+                  public void putSettings(String json) {
+                      SharedPreferences.Editor e = getSharedPreferences("pyide", Context.MODE_PRIVATE).edit();
+                      e.putString("cfg", json).apply();
+                  }
+
+                  @JavascriptInterface
+                  public void setBars(final String color, final boolean light) {
+                      runOnUiThread(() -> {
+                          try {
+                              int c = Color.parseColor(color);
+                              Window w = getWindow();
+                              w.setStatusBarColor(c);
+                              w.setNavigationBarColor(c);
+                              View d = w.getDecorView();
+                              int f = d.getSystemUiVisibility();
+                              int lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                              if (Build.VERSION.SDK_INT >= 26) lightFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                              f = light ? (f | lightFlags) : (f & ~lightFlags);
+                              d.setSystemUiVisibility(f);
+                              web.setBackgroundColor(c);
+                          } catch (Exception ignored) { }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void copy(final String text) {
+                      runOnUiThread(() -> {
+                          ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                          if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("PyIDERoid", text));
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public String version() {
+                      try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception e) { return "1.0.8"; }
+                  }
+
+                  @JavascriptInterface
+                  public void toast(final String msg) {
+                      runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+                  }
+              }
+          }
+          PYIDE_EOF
+
+          echo '>> app/src/main/res/drawable-anydpi-v26/ic_launcher.xml'
+          cat > app/src/main/res/drawable-anydpi-v26/ic_launcher.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+              <monochrome android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          PYIDE_EOF
+
+          echo '>> app/src/main/res/drawable/ic_bg.xml'
+          cat > app/src/main/res/drawable/ic_bg.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#1F2430" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#262C3A" android:pathData="M0,72L108,48V108H0Z" />
+          </vector>
+          PYIDE_EOF
+
+          echo '>> app/src/main/res/drawable/ic_bg_round.xml'
+          cat > app/src/main/res/drawable/ic_bg_round.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#1F2430"
+                  android:pathData="M30,8H78A22,22 0,0 1,100 30V78A22,22 0,0 1,78 100H30A22,22 0,0 1,8 78V30A22,22 0,0 1,30 8Z" />
+          </vector>
+          PYIDE_EOF
+
+          echo '>> app/src/main/res/drawable/ic_fg.xml'
+          cat > app/src/main/res/drawable/ic_fg.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#00000000" android:strokeColor="#5AA9F5"
+                  android:strokeWidth="7" android:strokeLineCap="round" android:strokeLineJoin="round"
+                  android:pathData="M35,39L50,54L35,69" />
+              <path android:fillColor="#00000000" android:strokeColor="#E8EAF0"
+                  android:strokeWidth="7" android:strokeLineCap="round"
+                  android:pathData="M56,69H73" />
+              <path android:fillColor="#F2C14E"
+                  android:pathData="M69,36m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+          </vector>
+          PYIDE_EOF
+
+          echo '>> app/src/main/res/drawable/ic_launcher.xml'
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:drawable="@drawable/ic_bg_round" />
+              <item android:drawable="@drawable/ic_fg" />
+          </layer-list>
+          PYIDE_EOF
+
+          echo '>> app/src/main/res/values/styles.xml'
+          cat > app/src/main/res/values/styles.xml <<'PYIDE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#1E1E1E</color>
+              <color name="bar">#2D2D2D</color>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bar</item>
+                  <item name="android:navigationBarColor">@color/bar</item>
+              </style>
+          </resources>
+          PYIDE_EOF
+
+          # keystore tetap (biar APK baru bisa install di atas versi lama)
+          base64 -d > app/pyideroid.jks <<'KEYSTORE_EOF'
+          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
+          qpL9WcyrP9LbHVMOAgInEA==
+          KEYSTORE_EOF
+          echo "Project siap:"; find . -type f -not -path "./.git/*" | sort
+
+      - name: Download Python engine (Skulpt 1.2.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack skulpt@1.2.0 --silent
+          tar -xzf skulpt-1.2.0.tgz package/dist/skulpt.min.js package/dist/skulpt-stdlib.js
+          cp package/dist/skulpt.min.js package/dist/skulpt-stdlib.js app/src/main/assets/
+          rm -rf package skulpt-1.2.0.tgz
+          ls -la app/src/main/assets
+
+      - name: Download font kode (JetBrains, Fira, Source, Plex, Ubuntu)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .fonttmp
+          css="$PWD/app/src/main/assets/fonts.css"
+          : > "$css"
+          cd .fonttmp
+          for spec in "jetbrains-mono@5.3.1|PI JetBrains" "fira-code@5.3.1|PI Fira" "source-code-pro@5.3.2|PI Source" "ibm-plex-mono@5.3.2|PI Plex" "ubuntu-mono@5.3.1|PI Ubuntu"; do
+            pkg="${spec%%|*}"; fam="${spec#*|}"; name="${pkg%@*}"
+            npm pack "@fontsource/$pkg" --silent >/dev/null
+            tgz=$(ls fontsource-"$name"-*.tgz)
+            tar -xzf "$tgz" "package/files/$name-latin-400-normal.woff2"
+            b64=$(base64 -w0 "package/files/$name-latin-400-normal.woff2")
+            printf "@font-face{font-family:'%s';src:url(data:font/woff2;base64,%s) format('woff2');font-weight:400;font-style:normal;font-display:block}\n" "$fam" "$b64" >> "$css"
+            rm -rf package "$tgz"
+            echo "font ok: $fam"
+          done
+          cd .. && rm -rf .fonttmp
+          ls -la "$css"
+
+      - name: Build APK
+        shell: bash
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        shell: bash
+        run: |
+          mv app/build/outputs/apk/debug/app-debug.apk PyIDERoid.apk
+          ls -la PyIDERoid.apk
+
+      - name: Upload artifact (cadangan)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PyIDERoid
+          path: PyIDERoid.apk
+          if-no-files-found: error
+
+      - name: Upload ke Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.8-${{ github.run_id }}
+          name: PyIDERoid 1.0.8 (build ${{ github.run_number }})
+          target_commitish: ${{ github.sha }}
+          body: |
+            PyIDERoid otomatis dari GitHub Actions.
+            Versi 1.0.8 - signing tetap, bisa langsung update di atas versi lama.
+          files: PyIDERoid.apk
